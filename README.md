@@ -1,10 +1,102 @@
-# Kalshi BTC 15-min scraper + "buy the favorite late" backtest
+# Kalshi 15-min crypto scraper + "buy the favorite late" backtest
 
-## Setup (run locally — my sandbox can't reach kalshi.com)
+## Setup
 
 ```bash
 pip install requests pandas tqdm numpy
 ```
+
+## Two different datasets in this repo
+
+| | candles (`scraper.py`) | trades (`trades_scraper.py`) |
+|---|---|---|
+| resolution | 1 minute (finest Kalshi offers) | every execution, sub-second stamps |
+| answers | "what was the price late in the window" | "could I actually have gotten filled at T-20s, at what price, in what size" |
+| used by | `backtest.py`, `simple_95_3min.py`, `compounding_strategy.py`, `stop_loss_backtest.py`, `calibration_scan.py` | `zec_backtest.py` |
+
+The candle-based scripts **cannot** evaluate an entry inside the final minute —
+the last candle spans the whole final 60 seconds, so "enter at 20s left" is not
+expressible, and those scripts implicitly assume you always get filled at the
+candle price. That assumption is exactly what's in question for late entries,
+which is why the ZEC work below is built on trade ticks instead.
+
+## ZEC (or any series): tick-level scrape + fill-aware backtest
+
+```bash
+python trades_scraper.py --series KXZEC15M --out kalshi_zec15m
+python trades_scraper.py --series KXBTC15M --out kalshi_btc15m_trades --limit-markets 1200
+
+# is a late entry reachable at all?
+python zec_backtest.py --trades kalshi_zec15m_trades.csv --meta kalshi_zec15m_meta.csv --fill-report
+
+# backtest a specific entry time
+python zec_backtest.py --trades kalshi_zec15m_trades.csv --meta kalshi_zec15m_meta.csv \
+                       --entry-seconds 20 --price-threshold 0.95
+
+# how does the edge change as you move the entry toward close?
+python zec_backtest.py --trades kalshi_zec15m_trades.csv --meta kalshi_zec15m_meta.csv --sweep
+```
+
+`zec_backtest.py` never assumes a fill. It places the order at `--entry-seconds`
+before close, then only fills against executions that **actually printed** on
+your side, at or below your limit, within `--fill-window` seconds. If nothing
+printed, the trade is recorded as a no-fill and excluded — so a market you
+couldn't have traded can't contribute fake P&L.
+
+**Watch the price ticks.** These crypto books quote in tenths of a cent up to
+`0.999`, not whole cents capped at `0.99`. At 20 seconds left the favorite is
+usually 0.992–0.999, meaning you risk ~99.9c to win ~0.1c.
+
+### Results on ZEC (4,097 settled markets, 2026-06-30 → 2026-08-12)
+
+**1. The fill asymmetry is real, but smaller than it looks.** Share of ZEC
+markets with at least one execution in a given window before close:
+
+| window | 15–20s | 20–30s | 30–45s | 45–60s | 60–120s |
+|---|---|---|---|---|---|
+| markets with any print | 24.7% | 49.6% | 57.3% | 69.9% | 92.0% |
+
+So a 20s-before-close entry is reachable in roughly a quarter of ZEC markets —
+better than nothing, but you are passing on ~75% of the book, and the backtest
+only counts the ones you could actually hit.
+
+**2. The strategy is not profitable — it is break-even noise.** Every entry
+time from 10s to 300s comes back `INCONCLUSIVE`, and the observed loss rate sits
+essentially on top of the break-even loss rate at each one:
+
+| entry | filled | win rate | loss rate | break-even loss rate | avg P&L/trade |
+|---|---|---|---|---|---|
+| 10s | 684 | 99.85% | 0.146% | 0.349% | +$0.27 |
+| 20s | 896 | 99.67% | 0.335% | 0.417% | +$0.11 |
+| 45s | 1345 | 99.33% | 0.669% | 0.674% | +$0.10 |
+| 120s | 1304 | 97.78% | 2.224% | 1.545% | +$0.02 |
+
+That is what an efficiently-priced book looks like: the contract price is a fair
+estimate of the settlement probability, and Kalshi's fee is roughly what tips it
+negative. Total P&L across 896 trades at the 20s entry was **+$100 on $72,388
+staked** (0.14%) — with a max drawdown of $89, i.e. one bad trade nearly erased
+six weeks of gains.
+
+**3. Why the win rate lies, and why there's no t-stat here any more.** A win
+pays ~$0.30 and a loss costs ~$99.50, so **239 wins are needed to repay one
+loss**. A t-test on mean P&L reports a confident-looking edge (t=+4.6 at the 10s
+entry, and it even survived a train/test split) purely because the loss tail is
+undersampled — the distribution is far too skewed for the normality a t-test
+assumes. `zec_backtest.py` therefore reports the decisive statistic instead: an
+exact (Clopper–Pearson) confidence interval on the **loss rate**, compared
+against the break-even loss rate `q* = 1 - price - fee`. On six weeks of ZEC
+data that CI straddles break-even at every horizon, so the data cannot tell a
+real edge from a slow bleed.
+
+**Bottom line:** ZEC's better late liquidity makes the trade *executable* where
+BTC's does not. It does not make it *profitable*. Being able to get filled at
+T-20s is necessary but not sufficient, and nothing here clears the fee.
+
+One caveat the backtest cannot answer: if ZEC's book is still quoting 99.9c
+fifteen seconds before settlement while BTC's has gone quiet, it is worth asking
+why someone is still offering. Whoever is resting that offer may be pricing off
+a faster ZEC index feed than yours, in which case the fills you get are the ones
+they were willing to give you.
 
 ## 1. Scrape history
 
